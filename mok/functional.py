@@ -346,6 +346,69 @@ def clear_workspace_cache() -> None:
     _WORKSPACE_CACHE.clear()
 
 
+def estimate_workspace_bytes(
+    config: MoKConfig,
+    *,
+    ep_size: int,
+    num_local_tokens: int,
+    hidden_size: int,
+    topk: int,
+) -> dict[str, int]:
+    """Estimates symmetric and local GPU memory bytes for a MoKWorkspace on CPU.
+
+    Inputs:
+        config:           MoKConfig
+        ep_size:          int (1, 4, 8, 16, 32, or 64)
+        num_local_tokens: int (>= 512, divisible by 256)
+        hidden_size:      int (> 0, divisible by 256)
+        topk:             int (1..255)
+
+    Outputs:
+        dict with keys: symmetric_bytes, local_bytes, total_bytes, schedule_capacity
+    """
+    if ep_size not in (1, 4, 8, 16, 32, 64):
+        raise ValueError("MoK EP size must be one of 1, 4, 8, 16, 32, 64")
+    if type(num_local_tokens) is not int or num_local_tokens < 512 or num_local_tokens % 256 != 0:
+        raise ValueError("num_local_tokens must be an integer >= 512 and divisible by 256")
+    if type(hidden_size) is not int or hidden_size <= 0 or hidden_size % 256 != 0:
+        raise ValueError("hidden_size must be a positive integer divisible by 256")
+    if type(topk) is not int or not 0 < topk <= 255:
+        raise ValueError("topk must be an integer in [1, 255]")
+    if (
+        type(config.schedule_capacity_multiplier) not in (int, float)
+        or not math.isfinite(config.schedule_capacity_multiplier)
+        or config.schedule_capacity_multiplier <= 0
+    ):
+        raise ValueError("schedule_capacity_multiplier must be a positive finite number")
+
+    schedule_capacity_factor = max(2, math.ceil(ep_size * config.schedule_capacity_multiplier))
+    schedule_capacity = num_local_tokens * topk * schedule_capacity_factor
+
+    # Matches create_workspace() allocations: bf16=2B, f32=4B, i32=4B.
+    shared_or_symm_bytes = (
+        2 * (num_local_tokens * hidden_size * 2)  # x_buffer, d_y_buffer
+        + 2 * (num_local_tokens * topk * hidden_size * 2)  # combine_buffer, d_x_routed_buffer
+        + 2 * (num_local_tokens * topk * 4)  # router_weight_buffer, d_router_weight_buffer
+        + (ep_size * num_local_tokens * topk * 4)  # all_gather_top_experts_buffer
+        + 4  # barrier_buffer
+    )
+    barrier_target_bytes = 4
+
+    if ep_size == 1:
+        symmetric_bytes = 0
+        local_bytes = shared_or_symm_bytes + barrier_target_bytes
+    else:
+        symmetric_bytes = shared_or_symm_bytes
+        local_bytes = barrier_target_bytes
+
+    return {
+        "symmetric_bytes": symmetric_bytes,
+        "local_bytes": local_bytes,
+        "total_bytes": symmetric_bytes + local_bytes,
+        "schedule_capacity": schedule_capacity,
+    }
+
+
 def build_schedule(
     workspace: MoKWorkspace,
     config: MoKConfig,

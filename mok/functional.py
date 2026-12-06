@@ -30,6 +30,26 @@ class MoKConfig:
     schedule_capacity_multiplier: float = 0.5
     all_gather_top_experts_chunk_bytes: int = 2048
 
+    def __post_init__(self) -> None:
+        for name in (
+            "fwd_num_comm_sms",
+            "bwd_num_comm_sms",
+            "minibatch_size",
+            "macrobatch_size",
+            "all_gather_top_experts_chunk_bytes",
+        ):
+            value = getattr(self, name)
+            if type(value) is not int or value <= 0:
+                raise ValueError(f"{name} must be a positive integer")
+        if self.all_gather_top_experts_chunk_bytes % 16 != 0:
+            raise ValueError("all_gather_top_experts_chunk_bytes must be divisible by 16")
+        if (
+            type(self.schedule_capacity_multiplier) not in (int, float)
+            or not math.isfinite(self.schedule_capacity_multiplier)
+            or self.schedule_capacity_multiplier <= 0
+        ):
+            raise ValueError("schedule_capacity_multiplier must be a positive finite number")
+
 
 @dataclass(frozen=True, slots=True)
 class MoKSchedule:
@@ -339,11 +359,13 @@ def clear_workspace_cache() -> None:
     Outputs:
         None
     """
-    for workspace in _WORKSPACE_CACHE.values():
-        barrier_all(workspace.barrier_buffer, workspace.barrier_buffer_ptrs,
-                    workspace.barrier_buffer_multicast_ptr, workspace.barrier_target)
-        torch.cuda.synchronize(workspace.device)
-    _WORKSPACE_CACHE.clear()
+    try:
+        for workspace in _WORKSPACE_CACHE.values():
+            barrier_all(workspace.barrier_buffer, workspace.barrier_buffer_ptrs,
+                        workspace.barrier_buffer_multicast_ptr, workspace.barrier_target)
+            torch.cuda.synchronize(workspace.device)
+    finally:
+        _WORKSPACE_CACHE.clear()
 
 
 def build_schedule(
